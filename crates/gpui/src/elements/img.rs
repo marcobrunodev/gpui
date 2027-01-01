@@ -235,19 +235,25 @@ impl Element for Img {
                             }
 
                             let image_size = data.render_size(frame_index);
+                            // An image without frames is 0x0, so the divisions below would give
+                            // NaN. A NaN ratio misses the layout cache on every draw. A NaN length
+                            // fills the element's maximum size, if it has one.
+                            let has_ratio = image_size.width > px(0.) && image_size.height > px(0.);
 
                             // With one dimension and an explicit ratio, leave the other
                             // dimension automatic so layout can resolve it against the parent.
                             let use_intrinsic_size = style.aspect_ratio.is_none()
                                 || (style.size.width == Length::Auto
                                     && style.size.height == Length::Auto);
-                            if style.aspect_ratio.is_none() {
+                            if style.aspect_ratio.is_none() && has_ratio {
                                 style.aspect_ratio = Some(image_size.width / image_size.height);
                             }
 
                             if use_intrinsic_size && style.size.width == Length::Auto {
                                 style.size.width = match style.size.height {
-                                    Length::Definite(DefiniteLength::Absolute(abs_length)) => {
+                                    Length::Definite(DefiniteLength::Absolute(abs_length))
+                                        if has_ratio =>
+                                    {
                                         let height_px = abs_length.to_pixels(window.rem_size());
                                         Length::Definite(
                                             px(image_size.width.0 * height_px.0
@@ -255,14 +261,18 @@ impl Element for Img {
                                             .into(),
                                         )
                                     }
-                                    Length::Definite(DefiniteLength::Fraction(_))
+                                    Length::Definite(
+                                        DefiniteLength::Absolute(_) | DefiniteLength::Fraction(_),
+                                    )
                                     | Length::Auto => Length::Definite(image_size.width.into()),
                                 };
                             }
 
                             if use_intrinsic_size && style.size.height == Length::Auto {
                                 style.size.height = match style.size.width {
-                                    Length::Definite(DefiniteLength::Absolute(abs_length)) => {
+                                    Length::Definite(DefiniteLength::Absolute(abs_length))
+                                        if has_ratio =>
+                                    {
                                         let width_px = abs_length.to_pixels(window.rem_size());
                                         Length::Definite(
                                             px(image_size.height.0 * width_px.0
@@ -270,7 +280,9 @@ impl Element for Img {
                                             .into(),
                                         )
                                     }
-                                    Length::Definite(DefiniteLength::Fraction(_))
+                                    Length::Definite(
+                                        DefiniteLength::Absolute(_) | DefiniteLength::Fraction(_),
+                                    )
                                     | Length::Auto => Length::Definite(image_size.height.into()),
                                 };
                             }
@@ -434,8 +446,9 @@ mod tests {
     use super::*;
     use crate::RenderImage;
     use crate::{
-        AppContext as _, Context, Corners, DevicePixels, ImageCacheError, IntoElement, Modifiers,
-        ParentElement as _, Render, Size, TestAppContext, canvas, div, point, px, relative, size,
+        AppContext as _, Context, Corners, DevicePixels, Empty, ImageCacheError, IntoElement,
+        Modifiers, ParentElement as _, Render, Size, TestAppContext, canvas, div, point, px,
+        relative, size,
     };
     use std::{cell::Cell, rc::Rc, sync::Arc};
 
@@ -1092,5 +1105,57 @@ mod tests {
                 .id(TEST_IMG_ID)
                 .into_any_element()
         });
+    }
+
+    #[gpui::test]
+    fn image_without_frames_reuses_its_layout(cx: &mut TestAppContext) {
+        for (name, image) in [("1x1", test_image(1)), ("empty", test_image(0))] {
+            // Each image has its own window, so only its first draw creates the layout node.
+            let mut window = cx.add_empty_window();
+            let space = size(px(200.), px(200.));
+            let needs_layout = [(); 3].map(|()| {
+                let mut needs_layout = false;
+                window.draw(point(px(0.), px(0.)), space, |window, cx| {
+                    let mut image = img(ImageSource::Render(image.clone())).into_any_element();
+                    let layout_id = image.request_layout(window, cx);
+                    needs_layout = window.is_layout_dirty(layout_id);
+                    image.layout_as_root(space.into(), window, cx);
+                    Empty
+                });
+                needs_layout
+            });
+            assert_eq!(needs_layout, [true, false, false], "{name} image");
+        }
+    }
+
+    #[gpui::test]
+    fn image_without_frames_takes_no_space_on_automatic_axes(cx: &mut TestAppContext) {
+        let mut window = cx.add_empty_window();
+        let cases: [(fn(Img) -> Img, Size<Pixels>); 3] = [
+            (|image| image, size(px(0.), px(0.))),
+            (
+                |image| image.w(px(100.)).max_h(px(30.)),
+                size(px(100.), px(0.)),
+            ),
+            (
+                |image| image.h(px(100.)).max_w(px(30.)),
+                size(px(0.), px(100.)),
+            ),
+        ];
+        for (index, (sizing, expected)) in cases.into_iter().enumerate() {
+            window.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+                div()
+                    .size_full()
+                    .child(
+                        sizing(img(ImageSource::Render(test_image(0))))
+                            .debug_selector(|| "image".into()),
+                    )
+                    .into_any_element()
+            });
+            let bounds = window
+                .debug_bounds("image")
+                .expect("the image should be laid out");
+            assert_eq!(bounds.size, expected, "sizing {index}");
+        }
     }
 }
